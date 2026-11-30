@@ -14,3 +14,10 @@ Ideias/táticas brutas desta sessão (promoção → GATILHOS-VIVOS quando valid
 - (W27) `meta-zcode.mjs` devolve `CLI version probe failed` sem `ZCODE_CLI_PATH`. Exportar `ZCODE_CLI_PATH="$LOCALAPPDATA/Programs/ZCode/resources/glm/zcode.cjs"` antes. Ele lista os modelos que o ZCode expõe aos agents, sem inferência.
 - (W27) `list-zcode-models.mjs --help` não mostra ajuda: executa e grava `artifacts/models.json` dentro do pacote da skill. Ler o cabeçalho do arquivo em vez de chamar `--help`.
 - (W27) Pedido pendente do dono que não vira item no `PENDENTES.md` some na próxima compactação e é reaprendido do zero. Virar item na hora, com dono e quando.
+- (W33) `opencode.cmd` sem o subcomando `run` trata `--format/--agent/--model` como flags globais e sai com "Unrecognized flag" (exit 1) — não é falha de auth. O executor monta `run` por padrão quando `command.args` está vazio.
+- (W33) `opencode` no `%APPDATA%\npm` é script `#!/bin/sh` (298 bytes); `CreateProcess` não o executa. Funciona `opencode.cmd` via `cmd.exe /c`. `exec.LookPath` acha, mas o wrap `cmd.exe /c` é obrigatório para `.cmd`/`.bat`.
+- (W33) `opencode run --format json` executa ferramentas locais quando o CLI esta autenticado (criou `PWNED.txt` no teste) — comportamento esperado do agente de codigo. Requisito de PRODUTO ao expor via proxy: limitar o escopo com agent deny-all (`.opencode/agents/<nome>.md`, `mode: primary`, `permissions: [{action: "*", resource: "*", effect: deny}]`), que bloqueia e nao cria o arquivo.
+- (W33) Em modo não-TTY o CLI nem sempre emite `step_finish`: a saída pode terminar em `text`. `usage` fica condicional; `tokens` não traz `total` (derive `input + output`).
+- (W33) `SanitizeOpenAICompatibility` descarta entradas com `base-url` vazio; um provider CLI (sem URL) precisa da exceção `e.Command != nil`.
+- (W33) `expandV8Groups` faz `deepCopyNode(group)` para `openai-compatibility`, então campo novo no grupo sobrevive ao layout v8; `keys` é obrigatório e aceita `[]`.
+- (W33) `gofmt -l` acusa o arquivo INTEIRO quando o working tree está CRLF; validar formatação numa cópia LF (`tr -d '\r'`) antes de concluir que há drift.

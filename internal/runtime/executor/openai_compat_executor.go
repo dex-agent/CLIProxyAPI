@@ -105,8 +105,11 @@ func (e *OpenAICompatExecutor) Execute(ctx context.Context, auth *cliproxyauth.A
 	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
 		return e.executeImages(ctx, auth, req, opts, endpointPath)
 	}
-	baseURL, apiKey := e.resolveCredentials(auth)
 	compat := e.resolveCompatConfig(auth, req)
+	if commandProvider(compat) != nil {
+		return e.executeCLI(ctx, auth, req, opts, compat)
+	}
+	baseURL, apiKey := e.resolveCredentials(auth)
 	return e.executeWithCredentials(ctx, auth, req, opts, baseURL, apiKey, compat)
 }
 
@@ -360,8 +363,11 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 	if endpointPath := openAICompatImageEndpointPath(opts); endpointPath != "" {
 		return e.executeImagesStream(ctx, auth, req, opts, endpointPath)
 	}
-	baseURL, apiKey := e.resolveCredentials(auth)
 	compat := e.resolveCompatConfig(auth, req)
+	if commandProvider(compat) != nil {
+		return e.executeCLIStream(ctx, auth, req, opts, compat)
+	}
+	baseURL, apiKey := e.resolveCredentials(auth)
 	return e.executeStreamWithCredentials(ctx, auth, req, opts, baseURL, apiKey, compat)
 }
 
@@ -876,6 +882,19 @@ func (e *OpenAICompatExecutor) executeOpenAICompatResponsesCompactionStream(ctx 
 }
 
 func (e *OpenAICompatExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if compat := e.resolveCompatConfig(auth, req); commandProvider(compat) != nil {
+		// The CLI transport has no tokenizer; report a local estimate instead of
+		// calling a provider endpoint that does not exist for this entry.
+		baseModel := thinking.ParseSuffix(req.Model).ModelName
+		translated, _, errTranslate := helps.TranslateRequestWithAPIKeyModelCompatibilityAndUpdateIntent(ctx, opts.Headers, e.cfg, opts.SourceFormat, sdktranslator.FromString("openai"), baseModel, req.Payload, false, helps.APIKeyModelIsCompat(req))
+		if errTranslate != nil {
+			return cliproxyexecutor.Response{}, errTranslate
+		}
+		estimate := int64(len(buildOpenAICompatCLIPrompt(translated))+3) / 4
+		doc := ojson.NewDocString("{}")
+		_ = doc.Set("total_tokens", estimate)
+		return cliproxyexecutor.Response{Payload: doc.Bytes()}, nil
+	}
 	if opts.SourceFormat == sdktranslator.FormatOpenAIResponse && opts.Alt != "responses/compact" {
 		if errExpand := helps.ExpandResponsesCompactionCapsules(&req, &opts, e.Identifier()); errExpand != nil {
 			return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadRequest, msg: errExpand.Error()}

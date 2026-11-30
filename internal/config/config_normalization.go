@@ -298,8 +298,9 @@ func (cfg *Config) SanitizeOpenAICompatibility() {
 		e.Prefix = normalizeModelPrefix(e.Prefix)
 		e.BaseURL = strings.TrimSpace(e.BaseURL)
 		e.Headers = NormalizeHeaders(e.Headers)
-		if e.BaseURL == "" {
-			// Skip providers with no base-url; treated as removed
+		if e.BaseURL == "" && e.Command == nil {
+			// Skip providers with no base-url; treated as removed.
+			// A CLI-backed entry has no base-url by design and stays.
 			continue
 		}
 		out = append(out, e)

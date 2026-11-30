@@ -1107,11 +1107,53 @@ func (m GeminiModel) GetIsCompat() bool        { return m.IsCompat }
 
 func (m GeminiModel) GetThinking() *registry.ThinkingSupport { return m.Thinking }
 
+// OpenAICompatibilityCommand turns an OpenAI-compatibility entry into a
+// CLI-backed provider: every request spawns the configured executable instead
+// of calling BaseURL over HTTP. No credential is stored here; the CLI owns its
+// own session.
+type OpenAICompatibilityCommand struct {
+	// Path is the executable to run (absolute or resolved by PATH).
+	// On Windows the npm shim is "opencode.cmd": a bare "opencode" is a POSIX shell script.
+	Path string `yaml:"path" json:"path"`
+
+	// Args are fixed arguments placed before the generated model and prompt arguments.
+	Args []string `yaml:"args,omitempty" json:"args,omitempty"`
+
+	// Agent is the CLI agent used for every run. Default "proxy-deny".
+	// The executor fails closed when the agent file is absent unless it manages it.
+	Agent string `yaml:"agent,omitempty" json:"agent,omitempty"`
+
+	// ModelPrefix is prepended to the upstream model name (e.g. "opencode/").
+	ModelPrefix string `yaml:"model-prefix,omitempty" json:"model-prefix,omitempty"`
+
+	// PromptVia selects prompt delivery: "stdin" (default) or "arg".
+	PromptVia string `yaml:"prompt-via,omitempty" json:"prompt-via,omitempty"`
+
+	// WorkDir is the working directory for the process and the root of the
+	// managed agent file. Required: it keeps the CLI away from the proxy's own repo.
+	WorkDir string `yaml:"work-dir" json:"work-dir"`
+
+	// MaxConcurrent caps simultaneous CLI processes for this provider. Default 2.
+	MaxConcurrent int `yaml:"max-concurrent,omitempty" json:"max-concurrent,omitempty"`
+
+	// TimeoutSeconds bounds a single CLI run. Zero means no local timeout and
+	// relies on the request context; it is not a network timeout.
+	TimeoutSeconds int `yaml:"timeout-seconds,omitempty" json:"timeout-seconds,omitempty"`
+
+	// ManageAgentFile writes the managed deny-all agent when Agent is the default
+	// value. Nil defaults to true.
+	ManageAgentFile *bool `yaml:"manage-agent-file,omitempty" json:"manage-agent-file,omitempty"`
+}
+
 // OpenAICompatibility represents the configuration for OpenAI API compatibility
 // with external providers, allowing model aliases to be routed through OpenAI API format.
 type OpenAICompatibility struct {
 	// Name is the identifier for this OpenAI compatibility configuration.
 	Name string `yaml:"name" json:"name"`
+
+	// Command enables the CLI-backed executor for this entry. When set, requests
+	// run the configured process per request instead of calling BaseURL.
+	Command *OpenAICompatibilityCommand `yaml:"command,omitempty" json:"command,omitempty"`
 
 	// Priority controls selection preference when multiple providers or credentials match.
 	// Higher values are preferred; defaults to 0.
