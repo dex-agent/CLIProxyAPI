@@ -38,11 +38,99 @@ const (
 // openAICompatCLIDenyAgent is the managed, text-only agent. It removes every
 // tool capability so a client cannot execute code on the proxy host through the
 // upstream CLI.
+//
+// Deny the named tool actions, never `action: "*"`: measured on 2026-12-01, a
+// wildcard deny makes OpenCode answer 429 FreeUsageLimitError for free models,
+// while the same agent with named actions answers normally and still refuses
+// every tool. The runner also aborts on any completed tool_use, so an action
+// that a future CLI version adds fails closed instead of executing.
+//
+// Both spellings of the same capability are listed because the documentation and
+// the 2.2.0 session database disagree (shell/bash, question/ask_user). Tools of
+// external MCP servers use a per-server action name and stay covered by the
+// tool_use gate.
+//
+// `execute` is deliberately NOT denied here: measured 2026-12-01, denying it in
+// the agent makes free models answer 429, and `effect: ask` does not block it
+// (an unattended run auto-approves). It stays available and the runner's
+// tool_use gate (502 on a completed execution) is the backstop; see the doc.
 const openAICompatCLIDenyAgent = `---
 description: CLI-backed proxy agent (text only)
 mode: primary
 permissions:
-  - action: "*"
+  - action: shell
+    resource: "*"
+    effect: deny
+  - action: bash
+    resource: "*"
+    effect: deny
+  - action: edit
+    resource: "*"
+    effect: deny
+  - action: write
+    resource: "*"
+    effect: deny
+  - action: patch
+    resource: "*"
+    effect: deny
+  - action: read
+    resource: "*"
+    effect: deny
+  - action: glob
+    resource: "*"
+    effect: deny
+  - action: grep
+    resource: "*"
+    effect: deny
+  - action: list
+    resource: "*"
+    effect: deny
+  - action: webfetch
+    resource: "*"
+    effect: deny
+  - action: websearch
+    resource: "*"
+    effect: deny
+  - action: skill
+    resource: "*"
+    effect: deny
+  - action: subagent
+    resource: "*"
+    effect: deny
+  - action: task
+    resource: "*"
+    effect: deny
+  - action: todowrite
+    resource: "*"
+    effect: deny
+  - action: ask_user
+    resource: "*"
+    effect: deny
+  - action: question
+    resource: "*"
+    effect: deny
+  - action: models
+    resource: "*"
+    effect: deny
+  - action: session_move
+    resource: "*"
+    effect: deny
+  - action: session_rename
+    resource: "*"
+    effect: deny
+  - action: worktree_create
+    resource: "*"
+    effect: deny
+  - action: worktree_list
+    resource: "*"
+    effect: deny
+  - action: opencode_list_mcp_resources
+    resource: "*"
+    effect: deny
+  - action: opencode_read_mcp_resource
+    resource: "*"
+    effect: deny
+  - action: external_directory
     resource: "*"
     effect: deny
 ---
@@ -121,8 +209,13 @@ func ensureOpenAICompatCLIAgentFile(command *config.OpenAICompatibilityCommand) 
 		if errMkdir := os.MkdirAll(filepath.Dir(path), 0o755); errMkdir != nil {
 			return statusErr{code: http.StatusBadGateway, msg: "cli provider: create agent dir: " + errMkdir.Error(), cause: errMkdir}
 		}
-		// Always rewrite the managed file: a hand-edited copy that allows tools
-		// would silently expose the host.
+		// Rewrite only when the content differs: a hand-edited copy that allows
+		// tools would silently expose the host, and a needless write invalidates
+		// the CLI's agent cache.
+		current, errRead := os.ReadFile(path)
+		if errRead == nil && string(current) == openAICompatCLIDenyAgent {
+			return nil
+		}
 		if errWrite := os.WriteFile(path, []byte(openAICompatCLIDenyAgent), 0o644); errWrite != nil {
 			return statusErr{code: http.StatusBadGateway, msg: "cli provider: write managed agent: " + errWrite.Error(), cause: errWrite}
 		}
@@ -283,7 +376,10 @@ func buildOpenAICompatCLIArgs(command *config.OpenAICompatibilityCommand, prefix
 	} else {
 		args = append(args, command.Args...)
 	}
-	args = append(args, "--format", "json")
+	// --standalone gives each run a private server: the shared background
+	// server caches agents by name, so a freshly rewritten deny-all agent can
+	// still answer 429 FreeUsageLimitError until the cache refreshes.
+	args = append(args, "--standalone", "--format", "json")
 	if agent := openAICompatCLIAgent(command); strings.TrimSpace(agent) != "" {
 		args = append(args, "--agent", agent)
 	}
@@ -467,7 +563,62 @@ func (e *OpenAICompatExecutor) prepareOpenAICompatCLIRequest(ctx context.Context
 	return prepared, nil
 }
 
-// executeCLI serves one request by running the configured CLI once.
+// runOpenAICompatCLIOnce prepares and runs the CLI once, returning the provider
+// payload (chat.completion) before any downstream translation. Both the
+// non-stream and stream paths translate exactly once from this payload.
+func (e *OpenAICompatExecutor) runOpenAICompatCLIOnce(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, compat *config.OpenAICompatibility, baseModel string, reporter *helps.UsageReporter) ([]byte, openAICompatCLIResult, openAICompatCLIRequest, error) {
+	prepared, errPrepare := e.prepareOpenAICompatCLIRequest(ctx, req, opts, baseModel)
+	if errPrepare != nil {
+		return nil, openAICompatCLIResult{}, prepared, errPrepare
+	}
+	reporter.SetTranslatedReasoningEffort(prepared.translated, prepared.to.String())
+
+	result, errRun := runOpenAICompatCLI(ctx, e.Identifier(), compat, baseModel, prepared.prompt)
+	if errRun != nil {
+		return nil, openAICompatCLIResult{}, prepared, errRun
+	}
+	body := buildOpenAICompatCLICompletion(baseModel, result)
+	reporter.ObserveResponseModel(body)
+	reporter.Publish(ctx, helps.ParseOpenAIUsage(body))
+	return body, result, prepared, nil
+}
+
+// buildOpenAICompatCLIChunk builds the delta frame for a CLI run. The finish
+// frame is separate: the responses translator turns finish_reason into the
+// terminal response.completed event only when it arrives on its own frame.
+func buildOpenAICompatCLIChunk(model string, result openAICompatCLIResult) []byte {
+	doc := ojson.NewDocString("{}")
+	_ = doc.Set("id", "chatcmpl-cli-"+result.SessionID)
+	_ = doc.Set("object", "chat.completion.chunk")
+	_ = doc.Set("created", time.Now().Unix())
+	_ = doc.Set("model", model)
+	_ = doc.Set("choices.0.index", 0)
+	_ = doc.Set("choices.0.delta.role", "assistant")
+	_ = doc.Set("choices.0.delta.content", result.Text)
+	return doc.Bytes()
+}
+
+// buildOpenAICompatCLIChunkFinal builds the closing frame with the stop reason
+// and usage.
+func buildOpenAICompatCLIChunkFinal(model string, result openAICompatCLIResult) []byte {
+	doc := ojson.NewDocString("{}")
+	_ = doc.Set("id", "chatcmpl-cli-"+result.SessionID)
+	_ = doc.Set("object", "chat.completion.chunk")
+	_ = doc.Set("created", time.Now().Unix())
+	_ = doc.Set("model", model)
+	_ = doc.Set("choices.0.index", 0)
+	// An empty delta must stay an object, not the string "{}".
+	_ = doc.Set("choices.0.delta", map[string]any{})
+	_ = doc.Set("choices.0.finish_reason", "stop")
+	if result.PromptTokens > 0 || result.CompletionTokens > 0 || result.TotalTokens > 0 {
+		_ = doc.Set("usage.prompt_tokens", result.PromptTokens)
+		_ = doc.Set("usage.completion_tokens", result.CompletionTokens)
+		_ = doc.Set("usage.total_tokens", result.TotalTokens)
+	}
+	return doc.Bytes()
+}
+
+// executeCLI serves one non-streaming request by running the configured CLI once.
 func (e *OpenAICompatExecutor) executeCLI(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, compat *config.OpenAICompatibility) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 
@@ -475,25 +626,19 @@ func (e *OpenAICompatExecutor) executeCLI(ctx context.Context, auth *cliproxyaut
 	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
 	defer reporter.TrackFailure(ctx, &err)
 
-	prepared, errPrepare := e.prepareOpenAICompatCLIRequest(ctx, req, opts, baseModel)
-	if errPrepare != nil {
-		return resp, errPrepare
-	}
-	reporter.SetTranslatedReasoningEffort(prepared.translated, prepared.to.String())
-
-	result, errRun := runOpenAICompatCLI(ctx, e.Identifier(), compat, baseModel, prepared.prompt)
+	body, _, prepared, errRun := e.runOpenAICompatCLIOnce(ctx, req, opts, compat, baseModel, reporter)
 	if errRun != nil {
 		return resp, errRun
 	}
-	body := buildOpenAICompatCLICompletion(baseModel, result)
-	reporter.ObserveResponseModel(body)
 
 	var param any
 	out := sdktranslator.TranslateNonStream(ctx, prepared.to, prepared.responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), prepared.translated, body, &param)
-	if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
+	if helps.ApplyPatchTranslationError(param) != nil {
 		return resp, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 	}
-	reporter.Publish(ctx, helps.ParseOpenAIUsage(body))
+	if len(out) == 0 {
+		return resp, openAICompatCLITranslationError(false, prepared.responseFormat)
+	}
 	if prepared.responseFormat == sdktranslator.FormatOpenAIResponse {
 		out = helps.EnsureResponsesUsageDetails(out)
 	}
@@ -501,28 +646,53 @@ func (e *OpenAICompatExecutor) executeCLI(ctx context.Context, auth *cliproxyaut
 	return resp, nil
 }
 
-// executeCLIStream answers a streaming request with a single completion frame.
-// The upstream CLI is one-shot, so no incremental chunks exist.
-func (e *OpenAICompatExecutor) executeCLIStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, compat *config.OpenAICompatibility) (*cliproxyexecutor.StreamResult, error) {
-	nonStreamOpts := opts
-	nonStreamOpts.Stream = false
-	resp, err := e.executeCLI(ctx, auth, req, nonStreamOpts, compat)
-	if err != nil {
-		return nil, err
+// executeCLIStream answers a streaming request from the one-shot CLI result.
+// The CLI payload is translated once from the provider schema (openai) to the
+// response schema the client asked for: translating a payload that is already
+// in the final schema produces no chunks and surfaces as a translation error.
+func (e *OpenAICompatExecutor) executeCLIStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, compat *config.OpenAICompatibility) (_ *cliproxyexecutor.StreamResult, err error) {
+	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
+
+	baseModel := thinking.ParseSuffix(req.Model).ModelName
+	reporter := helps.NewExecutorUsageReporter(ctx, e, baseModel, auth)
+	defer reporter.TrackFailure(ctx, &err)
+
+	_, result, prepared, errRun := e.runOpenAICompatCLIOnce(ctx, req, opts, compat, baseModel, reporter)
+	if errRun != nil {
+		return nil, errRun
 	}
-	to := sdktranslator.FromString("openai")
-	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
-	streamLine := append([]byte("data: "), resp.Payload...)
+
+	// The responses translator consumes chat.completion.chunk frames and emits
+	// the terminal response.completed only when it sees [DONE]. The chat handler
+	// instead prefixes "data: " and writes the closing [DONE] itself, so that
+	// path returns bare JSON frames and must not add a second terminator.
+	deltaLine := append([]byte("data: "), buildOpenAICompatCLIChunk(baseModel, result)...)
+	finalLine := append([]byte("data: "), buildOpenAICompatCLIChunkFinal(baseModel, result)...)
+	doneLine := []byte("data: [DONE]")
 	var param any
-	chunks := sdktranslator.TranslateStream(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), resp.Payload, streamLine, &param)
-	if helps.ApplyPatchTranslationError(param) != nil || len(chunks) == 0 {
-		return nil, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
-	}
+	var chunks [][]byte
 	hasDone := false
-	for i := range chunks {
-		if bytes.Contains(chunks[i], []byte("[DONE]")) {
-			hasDone = true
-			break
+	if prepared.responseFormat == sdktranslator.FormatOpenAI {
+		chunks = append(chunks, buildOpenAICompatCLIChunk(baseModel, result))
+		chunks = append(chunks, buildOpenAICompatCLIChunkFinal(baseModel, result))
+		hasDone = true
+	} else {
+		chunks = sdktranslator.TranslateStream(ctx, prepared.to, prepared.responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), prepared.translated, deltaLine, &param)
+		chunks = append(chunks, sdktranslator.TranslateStream(ctx, prepared.to, prepared.responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), prepared.translated, finalLine, &param)...)
+		if prepared.responseFormat == sdktranslator.FormatOpenAIResponse {
+			chunks = append(chunks, sdktranslator.TranslateStream(ctx, prepared.to, prepared.responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), prepared.translated, doneLine, &param)...)
+		}
+		if helps.ApplyPatchTranslationError(param) != nil {
+			return nil, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
+		}
+		if len(chunks) == 0 {
+			return nil, openAICompatCLITranslationError(true, prepared.responseFormat)
+		}
+		for i := range chunks {
+			if bytes.Contains(chunks[i], []byte("[DONE]")) {
+				hasDone = true
+				break
+			}
 		}
 	}
 	out := make(chan cliproxyexecutor.StreamChunk, len(chunks)+1)
@@ -543,7 +713,17 @@ func (e *OpenAICompatExecutor) executeCLIStream(ctx context.Context, auth *clipr
 		case <-ctx.Done():
 		}
 	}()
-	return &cliproxyexecutor.StreamResult{Headers: resp.Headers, Chunks: out}, nil
+	return &cliproxyexecutor.StreamResult{Headers: http.Header{"Content-Type": []string{"text/event-stream"}}, Chunks: out}, nil
+}
+
+// openAICompatCLITranslationError names the operation and the target format so
+// an empty translation is distinguishable from a real upstream tool error.
+func openAICompatCLITranslationError(stream bool, format sdktranslator.Format) statusErr {
+	mode := "non-stream"
+	if stream {
+		mode = "stream"
+	}
+	return statusErr{code: http.StatusBadGateway, msg: fmt.Sprintf("cli provider: %s translation to %s produced no payload", mode, format)}
 }
 
 // errOpenAICompatCLIUnsupported documents paths the CLI transport does not cover.

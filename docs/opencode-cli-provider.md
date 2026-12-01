@@ -62,16 +62,59 @@ declare and bound what it may do.
 The executor therefore:
 
 - requires a `work-dir` and keeps the CLI away from the proxy repository;
-- writes a managed, text-only agent (`proxy-deny`) with
-  `permissions: [{action: "*", resource: "*", effect: deny}]`;
+- writes a managed, text-only agent (`proxy-deny`) that denies the **named tool
+  actions**: `shell`/`bash`, `edit`/`write`/`patch`, `read`, `glob`, `grep`,
+  `list`, `webfetch`, `websearch`, `skill`, `subagent`/`task`, `todowrite`,
+  `ask_user`/`question`, `models`, `session_move`, `session_rename`,
+  `worktree_create`, `worktree_list`, `opencode_list_mcp_resources`,
+  `opencode_read_mcp_resource`, `external_directory`;
 - fails closed when a custom `agent` is configured but its file does not exist;
 - aborts the request (502) if any `tool_use` event reports a `completed`
   execution, so a request never silently returns output produced by tools
   outside the configured scope;
-- caps concurrent processes per provider (`max-concurrent`, bounded to 64).
+- runs every request with `--standalone` (a private server) and caps concurrent
+  processes per provider (`max-concurrent`, bounded to 64).
+
+The list includes the tools that 2.2.0 exposes beyond the classic file set (the
+MCP resource tools, session and worktree administration, `models`). Both
+spellings of the same capability are listed because the documentation and the
+session database disagree (`shell`/`bash`, `question`/`ask_user`). Tools of
+external MCP servers use a per-server action name (`<server>_*`) and are not
+enumerated; the tool-use gate is the backstop for them and for any tool a
+future version adds.
+
+### `execute` stays available (declared limit)
+
+`execute` runs JavaScript with `fetch` (network egress). Measured 2026-12-01:
+
+- denying it **in the agent** makes free models answer `429 FreeUsageLimitError`;
+- `effect: ask` does **not** block an unattended run — it auto-approved and the
+  fetch completed;
+- denying it in the project config (`permission.execute`) answered normally in
+  one probe, but the free quota ran out during the bisection, so that route is
+  **not proven**.
+
+Therefore the managed agent does not deny `execute`. The runner's tool-use gate
+(`502` on any `tool_use` with `completed`) is the backstop: the request is
+aborted and the client never receives the tool output, but the outbound fetch
+may already have happened before the abort.
+
+**Deployment requirement:** while this limitation exists, do not expose the
+proxy outside loopback (`host: 127.0.0.1`). A remote client could use `execute`
+to make the host fetch attacker-chosen URLs. Re-measure the config route when
+the free quota window reopens.
+
+### Never deny with the wildcard action
+
+Measured on 2026-12-01: a deny rule with `action: "*"` makes OpenCode answer
+`429 FreeUsageLimitError` for free models, while the same agent with the named
+actions above answers normally and still refuses every tool. The shared
+background server also caches agents by name, so a freshly rewritten agent can
+answer 429 until the cache refreshes; `--standalone` removes that dependency.
 
 `manage-agent-file: false` disables the managed file when an operator supplies
-their own deny-all agent; it does not relax the tool-use gate.
+their own deny-all agent; it does not relax the tool-use gate, and a
+wildcard-deny agent will hit the 429 above.
 
 ## Declared limits
 

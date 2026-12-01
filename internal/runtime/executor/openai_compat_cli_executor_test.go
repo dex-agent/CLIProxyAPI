@@ -8,6 +8,7 @@ import (
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 )
 
 // Fixtures copied from real `opencode run --format json` output measured on
@@ -133,6 +134,27 @@ func TestEnsureOpenAICompatCLIAgentFileWritesDenyAll(t *testing.T) {
 	if !strings.Contains(string(data), `effect: deny`) || !strings.Contains(string(data), `mode: primary`) {
 		t.Fatalf("managed agent is not deny-all: %s", data)
 	}
+	// A wildcard deny makes free models answer 429 at the upstream CLI
+	// (measured 2026-12-01); the managed agent must use named actions.
+	if strings.Contains(string(data), `action: "*"`) {
+		t.Fatalf("managed agent must not use a wildcard deny: %s", data)
+	}
+	for _, action := range []string{
+		"shell", "bash", "edit", "write", "patch", "read", "glob", "grep", "list",
+		"webfetch", "websearch", "skill", "subagent", "task", "todowrite",
+		"ask_user", "question", "models", "session_move", "session_rename",
+		"worktree_create", "worktree_list", "opencode_list_mcp_resources",
+		"opencode_read_mcp_resource", "external_directory",
+	} {
+		if !strings.Contains(string(data), "action: "+action) {
+			t.Fatalf("managed agent is missing the %s deny: %s", action, data)
+		}
+	}
+	// Denying execute in the agent makes free models answer 429 (measured
+	// 2026-12-01); it stays out of the managed deny list on purpose.
+	if strings.Contains(string(data), "action: execute") {
+		t.Fatalf("managed agent must not deny execute in-agent: %s", data)
+	}
 }
 
 func TestEnsureOpenAICompatCLIAgentFileRequiresWorkDir(t *testing.T) {
@@ -176,16 +198,37 @@ func TestResolveOpenAICompatCLICommandKeepsExplicitPath(t *testing.T) {
 func TestBuildOpenAICompatCLIArgs(t *testing.T) {
 	command := &config.OpenAICompatibilityCommand{Path: "opencode", ModelPrefix: "opencode/"}
 	args := buildOpenAICompatCLIArgs(command, nil, "deepseek-v4.1-flash-free", "hi")
-	want := []string{"run", "--format", "json", "--agent", "proxy-deny", "--model", "opencode/deepseek-v4.1-flash-free"}
+	want := []string{"run", "--standalone", "--format", "json", "--agent", "proxy-deny", "--model", "opencode/deepseek-v4.1-flash-free"}
 	if strings.Join(args, " ") != strings.Join(want, " ") {
 		t.Fatalf("args = %v, want %v", args, want)
 	}
 
 	custom := &config.OpenAICompatibilityCommand{Path: "opencode", Args: []string{"exec"}, PromptVia: "arg"}
 	customArgs := buildOpenAICompatCLIArgs(custom, []string{"/c", "opencode.cmd"}, "m", "hello")
-	wantCustom := []string{"/c", "opencode.cmd", "exec", "--format", "json", "--agent", "proxy-deny", "--model", "m", "hello"}
+	wantCustom := []string{"/c", "opencode.cmd", "exec", "--standalone", "--format", "json", "--agent", "proxy-deny", "--model", "m", "hello"}
 	if strings.Join(customArgs, " ") != strings.Join(wantCustom, " ") {
 		t.Fatalf("custom args = %v, want %v", customArgs, wantCustom)
+	}
+}
+
+func TestOpenAICompatCLITranslationErrorNamesOperationAndFormat(t *testing.T) {
+	nonStream := openAICompatCLITranslationError(false, sdktranslator.FormatOpenAIResponse)
+	if nonStream.code != 502 {
+		t.Fatalf("code = %d, want 502", nonStream.code)
+	}
+	for _, want := range []string{"non-stream", "openai-response", "no payload"} {
+		if !strings.Contains(nonStream.msg, want) {
+			t.Fatalf("message = %q, missing %q", nonStream.msg, want)
+		}
+	}
+	stream := openAICompatCLITranslationError(true, sdktranslator.FormatOpenAI)
+	for _, want := range []string{"stream", "openai", "no payload"} {
+		if !strings.Contains(stream.msg, want) {
+			t.Fatalf("message = %q, missing %q", stream.msg, want)
+		}
+	}
+	if stream.msg == nonStream.msg {
+		t.Fatal("stream and non-stream messages must differ")
 	}
 }
 
