@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -45,6 +47,80 @@ func ensureOpenAICompatUserAgent(r *http.Request, clientHeaders ...http.Header) 
 	misc.EnsureHeader(r.Header, util.ResolveClientHeaders(r, clientHeaders...), "User-Agent", openAICompatDefaultUserAgent)
 }
 
+// openAICompatAutoSession is the config placeholder that asks the executor to
+// build a truthful OpenCode session id per conversation instead of shipping a
+// static profile name (measured sin: "ses_cliproxyapi_gratis").
+const openAICompatAutoSession = "auto"
+
+// openAICompatSessionID derives a deterministic OpenCode session id
+// (ses_ + 26 base36 chars) from the request's canonical session id, falling
+// back to the request id when no conversation identity exists.
+func openAICompatSessionID(opts cliproxyexecutor.Options) string {
+	seed, _ := opts.Metadata[cliproxyexecutor.CanonicalSessionIDMetadataKey].(string)
+	if strings.TrimSpace(seed) == "" {
+		seed, _ = opts.Metadata[cliproxyexecutor.RequestIDMetadataKey].(string)
+	}
+	if strings.TrimSpace(seed) == "" {
+		seed = "cli-proxy-api"
+	}
+	sum := sha256.Sum256([]byte("opencode-session:" + seed))
+	n := new(big.Int).SetBytes(sum[:16])
+	alpha := "0123456789abcdefghijklmnopqrstuvwxyz"
+	out := make([]byte, 26)
+	base := big.NewInt(36)
+	mod := new(big.Int)
+	for i := len(out) - 1; i >= 0; i-- {
+		n.DivMod(n, base, mod)
+		out[i] = alpha[mod.Int64()]
+	}
+	return "ses_" + string(out)
+}
+
+// config header attrs carry the "header:" prefix (see util.ApplyCustomHeadersFromAttrs);
+// the session key is matched case-insensitively after the prefix.
+func openCodeSessionAttrKey(attrs map[string]string) (string, bool) {
+	for k, v := range attrs {
+		if strings.HasPrefix(k, "header:") &&
+			strings.EqualFold(strings.TrimSpace(strings.TrimPrefix(k, "header:")), "x-opencode-session") &&
+			strings.EqualFold(strings.TrimSpace(v), openAICompatAutoSession) {
+			return k, true
+		}
+	}
+	return "", false
+}
+
+// resolveDynamicOpenCodeHeaders returns a copy of attrs with the
+// x-opencode-session value of "auto" replaced by the derived session id.
+func resolveDynamicOpenCodeHeaders(attrs map[string]string, opts cliproxyexecutor.Options) map[string]string {
+	key, ok := openCodeSessionAttrKey(attrs)
+	if !ok {
+		return attrs
+	}
+	out := make(map[string]string, len(attrs))
+	for k, v := range attrs {
+		out[k] = v
+	}
+	out[key] = openAICompatSessionID(opts)
+	return out
+}
+
+// dropUnresolvedOpenCodeSession removes an unresolved "auto" session placeholder
+// for paths without execution options (never send the literal placeholder).
+func dropUnresolvedOpenCodeSession(attrs map[string]string) map[string]string {
+	key, ok := openCodeSessionAttrKey(attrs)
+	if !ok {
+		return attrs
+	}
+	out := make(map[string]string, len(attrs))
+	for k, v := range attrs {
+		if k == key {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
 // OpenAICompatExecutor implements a stateless executor for OpenAI-compatible providers.
 // It performs request/response translation and executes against the provider base URL
 // using per-auth credentials (API key) and per-auth HTTP transport (proxy) from context.
@@ -80,7 +156,9 @@ func (e *OpenAICompatExecutor) PrepareRequest(req *http.Request, auth *cliproxya
 	if auth != nil {
 		attrs = auth.Attributes
 	}
-	util.ApplyCustomHeadersFromAttrs(req, attrs)
+	// No execution options here (passthrough path): an "auto" session placeholder
+	// cannot be resolved truthfully, so it is dropped instead of sent.
+	util.ApplyCustomHeadersFromAttrs(req, dropUnresolvedOpenCodeSession(attrs))
 	return nil
 }
 
@@ -200,6 +278,7 @@ func (e *OpenAICompatExecutor) executeWithCredentials(ctx context.Context, auth 
 	if auth != nil {
 		attrs = auth.Attributes
 	}
+	attrs = resolveDynamicOpenCodeHeaders(attrs, opts)
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs, opts.Headers)
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
@@ -304,6 +383,7 @@ func (e *OpenAICompatExecutor) executeImages(ctx context.Context, auth *cliproxy
 	if auth != nil {
 		attrs = auth.Attributes
 	}
+	attrs = resolveDynamicOpenCodeHeaders(attrs, opts)
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs, opts.Headers)
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
@@ -448,6 +528,7 @@ func (e *OpenAICompatExecutor) executeStreamWithCredentials(ctx context.Context,
 	if auth != nil {
 		attrs = auth.Attributes
 	}
+	attrs = resolveDynamicOpenCodeHeaders(attrs, opts)
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs, opts.Headers)
 	httpReq.Header.Set("Accept", "text/event-stream")
 	httpReq.Header.Set("Cache-Control", "no-cache")
@@ -738,6 +819,7 @@ func (e *OpenAICompatExecutor) executeImagesStream(ctx context.Context, auth *cl
 	if auth != nil {
 		attrs = auth.Attributes
 	}
+	attrs = resolveDynamicOpenCodeHeaders(attrs, opts)
 	util.ApplyCustomHeadersFromAttrs(httpReq, attrs, opts.Headers)
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
